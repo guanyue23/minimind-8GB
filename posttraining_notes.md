@@ -89,3 +89,25 @@ python train_grpo.py --reasoning 0 --data_path ../dataset/rlaif-smoke.jsonl \
 - 留出 50（新）：base −2.203, ppo_2h −2.242, ppo_k3 −2.219
 - 所有 diff |t| < 1.3 → 不显著；ppo_2h 在旧留出的 +0.064 在新留出变成 −0.039 → 大概率是噪声
 - 结论：KL 修好、训练过程正常，但 reward 没有可见提升；50 题留出的 SE≈0.06，要看出 +0.1 的差异需要几百题
+
+
+### 长跑复现命令
+
+```bash
+# 数据切片（rlaif.jsonl 共 19502 行，0-based）
+#   [0:2700]  -> rlaif-2h.jsonl          （第 1 次训练）
+#   [2700:2750] -> 旧留出 50
+#   [2750:5250] -> rlaif-cont-train.jsonl（第 2 次训练）
+#   [5250:5300] -> rlaif-cont-holdout.jsonl（新留出 50）
+cd trainer
+# 第 1 次：ppo_2h，2700 步
+python train_ppo.py --data_path ..\dataset\rlaif-2h.jsonl --reasoning 0 \
+  --batch_size 1 --epochs 1 --num_workers 0 --max_seq_len 192 --max_gen_len 128 \
+  --save_weight ppo_2h --save_interval 300 --log_interval 25 --update_old_actor_freq 4
+
+# 第 2 次：ppo_k3，2500 步（修 KL 后，从 ppo_2h 权重续；optimizer/scheduler 重置）
+python train_ppo.py --data_path ..\dataset\rlaif-cont-train.jsonl --reasoning 0 \
+  --batch_size 1 --epochs 1 --num_workers 0 --max_seq_len 192 --max_gen_len 128 \
+  --save_weight ppo_k3 --save_interval 300 --log_interval 25 --update_old_actor_freq 4 \
+  --resume_weights_from ppo_2h
+```
