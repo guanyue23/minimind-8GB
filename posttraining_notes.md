@@ -52,17 +52,12 @@ python train_grpo.py --reasoning 0 --data_path ../dataset/rlaif-smoke.jsonl \
 - 产物：`out/grpo_smoke_512.pth`（58.2 MB）、`checkpoints/grpo_smoke_512_resume.pth`
 - 为什么 loss 是 0：`train_grpo.py:200` 的 ratio 写成 `torch.exp(per_token_logps - per_token_logps.detach())`，恒等于 1（clip 永远不会触发，即 issue #563）；同时 `:185` 把 advantages 做了全 batch 零均值归一化，KL≈0 时 loss 的标量就约等于 0。**不要把 0.000000 当成“训练成功”**。
 
-## 问题记录（现象 → 根因 → 改法）
+## 问题记录（只留与训练本身有关的 2 条）
 
-| # | 现象 | 根因 | 改法 |
+| # | 现象 | 原因 | 处理 |
 |---|---|---|---|
-| 1 | `ImportError: cannot import name 'RLAIFDataset' from 'dataset.lm_dataset'` | 本地 lm_dataset.py 只有 PretrainDataset / SFTDataset，缺 RL 用的数据集类 | 从上游 jingyaogong/minimind 的 lm_dataset.py 搬来 RLAIFDataset（追加在文件末尾） |
-| 2 | `dataset/rlaif-mini.jsonl` 不存在 | 原仓库默认路径叫 rlaif-mini，HF 数据集里只有 rlaif.jsonl（19,502 行，23.75 MB） | 下载 rlaif.jsonl，取前 200 行写 rlaif-mini.jsonl；再挑 12 条最短 prompt 写 rlaif-smoke.jsonl（2847 字节） |
-| 3 | reward model 找不到（默认 `../../internlm2-1_8b-reward`） | 该目录要自行下载，3.4 GB（两个 safetensors，1981 + 1418 MB） | 从 hf-mirror 下载到 `D:\daima\python project\internlm2-1_8b-reward`，显存 3.4 GB 可加载（实测加载 3.3 s，get_score 返回 −2.42） |
-| 4 | 默认 `--reasoning 1` 加载的 `reason_512.pth` 不存在 | `base_weight = "reason" if args.reasoning == 1 else "full_sft"`，我们只有 full_sft | 传 `--reasoning 0`（同时也不走思考格式奖励那条分支） |
-| 5 | 默认 `max_gen_len=1536`、`max_seq_len=66` 对 8GB 太大 | 未改；smoke 用 128 / 64 | Avg Response Len 恒 64 → 被 max_gen_len 截断，没学会停；smoke 不说明效果 |
-| 6 | GRPO 每步 Actor Loss 0.000000 | ratio 恒 1（:200）+ advantages 全 batch 零均值（:185）+ KL≈0 | 记录，不改；这是已知 issue #563，补跑时应修 |
-| 7 | hf-mirror 下载大文件中断：`IncompleteRead(32535460 bytes read, 1948857084 more expected)` | 单连接大文件断流 | snapshot_download 重试会断点续传；最后改成 8 路 Range 并行下完并合并，最终大小 1,981,392,544 字节 |
+| 1 | 默认 `max_gen_len=1536`、`max_seq_len=66` 对 8GB 太大 | 是给大显存/长文本的默认值 | smoke 用 `--max_seq_len 128 --max_gen_len 64`；**Avg Response Len 恒 64 → 被 max_gen_len 截断，没生成 EOS** |
+| 2 | GRPO 每步 Actor Loss 0.000000 | `train_grpo.py:200` 的 ratio 写成 `exp(per_token_logps - per_token_logps.detach())` 恒等于 1（clip 永不触发，issue #563）；`:185` 又把 advantages 做了全 batch 零均值归一化，KL≈0 时标量 loss 就是 0 | 记录，不改；补跑时要修 |
 
 ## 复现（smoke）
 

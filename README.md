@@ -43,7 +43,7 @@
 | `trainer/trainer_utils.py` | 学习率、日志、checkpoint（改写） |
 | `dataset/lm_dataset.py` | PretrainDataset / SFTDataset（含上面的数据修复） |
 | `trainer/train_full_sft.py` … | 其余训练脚本（含 train_lora.py / train_ppo.py / train_grpo.py）来自 MiniMind 原仓库 |
-| `posttraining_notes.md` | 后训练 smoke 的命令、数字、7 条问题 |
+| `posttraining_notes.md` | 后训练 smoke 的命令、数字、2 条问题 |
 | `dataset/rlaif-mini.jsonl`、`dataset/rlaif-smoke.jsonl` | 后训练用的小样本（rlaif.jsonl 的前 200 行 / 12 条最短 prompt） |
 | `out/lora/lora_smoke_200_512.pth`、`out/ppo_smoke_512.pth`、`out/grpo_smoke_512.pth` | 三段 smoke 的产物（不入库） |
 | `model/MokioModel.py`、`model/model_lora.py` | 模型结构来自 MokioMind 教程版本，非本人原创 |
