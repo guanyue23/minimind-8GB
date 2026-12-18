@@ -67,7 +67,7 @@ python trainer/train_full_sft.py --data_path dataset/sft_t2t_mini.jsonl \
 
 ## 没有做的
 
-- 后训练只做了小样本 smoke：LoRA 200 条 / 50 步，PPO、GRPO 12 条 / 12 步。**只证明链路跑通，不说明效果**；没有做 DPO，没有做规模评测。
+- 后训练：LoRA 200 条 / 50 步 smoke；PPO 跑了 2700 步 + 修 KL 后 2500 步（留出 50 题 reward 无显著提升）；GRPO 12 步。**只证明链路跑通，不说明效果**；没有做 DPO，没有做规模评测。
 - 没有做规模评测与推理速度基准。
 
 ## 许可

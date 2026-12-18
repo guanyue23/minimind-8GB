@@ -250,7 +250,10 @@ def ppo_train_epoch(
 
         # 计算KL散度和ratio
         kl = (actor_logp - old_logp).mean()
-        kl_ref = (actor_logp - ref_logp).mean()
+        # k3 KL 估计器（逐 token，非负）: exp(r)-r-1, r=log(pi_ref/pi_actor)
+        log_ratio = torch.clamp(ref_logp_tokens.float() - logp_tokens.float(), max=10.0)
+        per_token_k3 = torch.exp(log_ratio) - log_ratio - 1.0
+        kl_ref = (per_token_k3 * final_mask).sum() / final_mask.sum().clamp(min=1)
         ratio = torch.exp(actor_logp - old_logp)  # [B]
 
         # PPO裁剪损失
@@ -475,6 +478,13 @@ if __name__ == "__main__":
         help="是否自动检测&续训（0=否，1=是）",
     )
 
+    parser.add_argument(
+        "--resume_weights_from",
+        type=str,
+        default=None,
+        help="用该实验名的 checkpoint 初始化 actor/old/critic 权重（不恢复 optimizer/scheduler/step）",
+    )
+
     # ========== 实验跟踪 ==========
     parser.add_argument("--use_wandb", action="store_true", help="是否使用wandb")
     parser.add_argument(
@@ -544,6 +554,14 @@ if __name__ == "__main__":
     critic_model = CriticModel(lm_config)
     critic_model.load_state_dict(state_dict, strict=False)
     critic_model = critic_model.to(args.device)
+
+    # ========== 可选：用旧实验的权重初始化 actor/old/critic（不恢复优化器与步数） ==========
+    if args.resume_weights_from:
+        wckp = lm_checkpoint(lm_config, weight=args.resume_weights_from, save_dir="../checkpoints")
+        actor_model.load_state_dict(wckp["model"])
+        old_actor_model.load_state_dict(wckp["model"])
+        critic_model.load_state_dict(wckp["critic_model"])
+        Logger(f"已从 {args.resume_weights_from} 载入 actor/old_actor/critic 权重（optimizer/scheduler 重置）")
 
     # 📚 Reward模型（奖励函数）
     reward_model = AutoModel.from_pretrained(

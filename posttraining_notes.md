@@ -65,3 +65,27 @@ python train_grpo.py --reasoning 0 --data_path ../dataset/rlaif-smoke.jsonl \
 `rlaif.jsonl`（23.75 MB）→ `dataset/rlaif.jsonl`；前 200 行 → `dataset/rlaif-mini.jsonl`；短 prompt 12 条 → `dataset/rlaif-smoke.jsonl`。
 
 备注：`RLAIFDataset` 的 `__getitem__` 返回 `{'prompt': ..., 'answer': ''}`（只有 prompt，答案由模型现场生成）——这是它和 SFTDataset 的区别。
+
+
+## PPO 两次长跑记录（2026-12-18）
+
+> smoke 只证明代码链路能跑通；下面两次是在 rlaif 数据上把 PPO 真正跑了一段。**结论：reward 没有显著提升，不能作为效果证据。**
+
+### 第 1 次：ppo_2h — 2700 步 / 53 min
+- 数据：`dataset/rlaif-2h.jsonl` = rlaif 第 1–2700 条；留出 = 第 2701–2750 条（50）
+- 参数：max_seq_len 192, max_gen_len 128, batch 1, lr 8e-8（cosine 到 8e-9）, clip 0.1, vf_coef 0.5, kl_coef 0.02, update_old_actor_freq 4
+- 权重：`out/ppo_2h_512.pth`
+- 训练 reward 窗口均值 −2.42 → −2.18，震荡无趋势；Avg Response Len 101.7（108 条日志里 72 条 = 128，仍顶到 cap）
+- 留出 50：full_sft −2.541 vs ppo_2h −2.478，diff +0.064，SE 0.050，t=1.27（不显著），win 25 / lose 16 / tie 9
+- 问题：`kl_ref = (actor_logp - ref_logp).mean()` 从 −0.097 漂到 −0.880（可为负，不是 KL），还被 0.02×kl_ref 直接加进 loss
+
+### 第 2 次：ppo_k3 — 2500 步 / 82 min（修 KL 后，从 ppo_2h 权重继续）
+- 代码改动 `trainer/train_ppo.py`：KL 换成 k3 非负估计器 `exp(r) − r − 1`，r = ref_logp − actor_logp（逐 token，按 final_mask 平均）；新增 `--resume_weights_from ppo_2h`（只载 actor/old/critic 权重，optimizer/scheduler/step 重置；ref 仍是 full_sft）
+- 数据：rlaif 第 2751–5250 条（2500）；新留出 = 第 5251–5300 条（50）
+- 权重：`out/ppo_k3_512.pth`
+- KL_ref 全程 0.0000–0.0062（均值 0.0022），不再漂 → 修复生效
+- reward 300-step 窗口：−2.64, −2.28, −2.49, −2.57, −2.42, −2.20, −2.05, −2.29, −2.00；整体 −2.353，无趋势；len 116.7
+- 留出 50（旧）：base −2.541, ppo_2h −2.478, ppo_k3 −2.492
+- 留出 50（新）：base −2.203, ppo_2h −2.242, ppo_k3 −2.219
+- 所有 diff |t| < 1.3 → 不显著；ppo_2h 在旧留出的 +0.064 在新留出变成 −0.039 → 大概率是噪声
+- 结论：KL 修好、训练过程正常，但 reward 没有可见提升；50 题留出的 SE≈0.06，要看出 +0.1 的差异需要几百题
