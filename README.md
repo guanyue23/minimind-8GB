@@ -1,6 +1,6 @@
 # MiniMind · 8GB 单卡复现（Pre-train + SFT + 后训练 smoke）
 
-> 学习性复现，不是原创项目。模型结构来自 [jingyaogong/minimind](https://github.com/jingyaogong/minimind)（Apache-2.0）及 MokioMind 教程版本；本仓库记录我在 RTX 5060 Laptop 8GB 上跑通预训练 → SFT 的改法、踩坑和结果，以及 LoRA / PPO / GRPO 三段后训练的小样本 smoke。
+> 学习性复现，不是原创项目。模型结构来自 [jingyaogong/minimind](https://github.com/jingyaogong/minimind)（Apache-2.0）及 MokioMind 教程版本；本仓库记录我在 RTX 5060 Laptop 8GB 上跑通预训练 → SFT 的改法、踩坑和结果，以及 LoRA / PPO / GRPO 三段后训练的小样本 smoke 和两次 PPO 长跑（reward 无显著提升）。
 
 ## 结果
 
@@ -24,6 +24,17 @@
 - 命令、问题和完整数字见 [`posttraining_notes.md`](posttraining_notes.md)。
 - **GRPO 的 loss 恒为 0 不是收敛**：`train_grpo.py:200` 的 ratio 恒等于 1（issue #563，clip 永不触发），`:185` 又把 advantages 做了全 batch 零均值；KL≈0 时标量 loss 就是 0。
 - 所有 Avg Response Len 都是 max_gen_len=64 → 输出被截断、没生成 EOS。**smoke 不代表模型效果。**
+
+### PPO 长跑（2026-12-18）
+
+| 实验 | 步数 | 数据 | 耗时 | 留出 50 题 reward（base → PPO） |
+|---|---|---|---|---|
+| ppo_2h | 2700 | rlaif 1–2700 | 53 min | −2.541 → −2.478（+0.064, t=1.27，不显著） |
+| ppo_k3（修 KL 后接续） | 2500 | rlaif 2751–5250 | 82 min | 旧留出 −2.541 → −2.492；新留出 −2.203 → −2.219（均不显著） |
+
+- 修了 `train_ppo.py` 的 KL 项：原来是 `(actor_logp − ref_logp).mean()`（可为负，−0.097 漂到 −0.880）；换成 k3 非负估计器 `exp(r) − r − 1`（r = ref_logp − actor_logp，逐 token，按 final_mask 平均），修后全程 0.0000–0.0062。
+- 新增 `--resume_weights_from ppo_2h`：只载 actor/old/critic 权重，optimizer/scheduler/step 重置（否则 lr 会被恢复到余弦谷底）。
+- 结论：KL 修好、训练过程正常，但 reward 没有显著提升（50 题留出 SE≈0.06，所有 |t|<1.3）。**不作为效果证据。** 完整数字见 `posttraining_notes.md`。
 
 ## 我改了什么
 
