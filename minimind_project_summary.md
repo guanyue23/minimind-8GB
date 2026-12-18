@@ -519,7 +519,7 @@ self.model.embed_tokens.weight = self.lm_head.weight
 
 ## 六、RL（对齐）
 
-> 状态：这一节的训练代码已逐行读过并做了机制笔记，**未实跑**（8GB 显存与时间限制）。
+> 状态：这一节的训练代码已逐行读过并做了机制笔记。2026-12-18 在 8GB 卡上补了**小样本 smoke**（LoRA 200 条 / 50 步；PPO、GRPO 12 条 / 12 步），命令与问题见 `posttraining_notes.md`；**只证明链路跑通，不代表效果**。
 
 ### 为什么需要
 

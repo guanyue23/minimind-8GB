@@ -1,6 +1,6 @@
-# MiniMind · 8GB 单卡复现（Pre-train + SFT）
+# MiniMind · 8GB 单卡复现（Pre-train + SFT + 后训练 smoke）
 
-> 学习性复现，不是原创项目。模型结构来自 [jingyaogong/minimind](https://github.com/jingyaogong/minimind)（Apache-2.0）及 MokioMind 教程版本；本仓库记录我在 RTX 5060 Laptop 8GB 上跑通预训练 → SFT 的改法、踩坑和结果。
+> 学习性复现，不是原创项目。模型结构来自 [jingyaogong/minimind](https://github.com/jingyaogong/minimind)（Apache-2.0）及 MokioMind 教程版本；本仓库记录我在 RTX 5060 Laptop 8GB 上跑通预训练 → SFT 的改法、踩坑和结果，以及 LoRA / PPO / GRPO 三段后训练的小样本 smoke。
 
 ## 结果
 
@@ -13,12 +13,27 @@
 - 硬件：RTX 5060 Laptop 8GB；全程无 OOM。
 - 配置：batch 16、梯度累积、bf16 混合精度、grad_clip 1.0、max_seq_len 512。
 
+### 后训练 smoke（2026-12-18，只证明链路能跑通）
+
+| 阶段 | 数据 | 步数 | 结果 |
+|---|---|---|---|
+| LoRA (r=8) | sft_t2t_mini 前 200 条 | 50 | loss 1.754 → 2.102；LoRA 参数 0.131 M（0.50%） |
+| PPO | rlaif-smoke 12 条 | 12 | Actor Loss 2.099 → 2.515；Reward −2.65 → −3.00 |
+| GRPO (num_gen=4) | rlaif-smoke 12 条 | 12 | Reward −2.68 → −2.41；Actor Loss 每一步打印 0.000000（见下） |
+
+- 命令、问题和完整数字见 [`posttraining_notes.md`](posttraining_notes.md)。
+- **GRPO 的 loss 恒为 0 不是收敛**：`train_grpo.py:200` 的 ratio 恒等于 1（issue #563，clip 永不触发），`:185` 又把 advantages 做了全 batch 零均值；KL≈0 时标量 loss 就是 0。
+- 所有 Avg Response Len 都是 max_gen_len=64 → 输出被截断、没生成 EOS。**smoke 不代表模型效果。**
+
 ## 我改了什么
 
 1. **8GB 显存适配**——重写 `trainer/train_pretrain.py` 的训练循环与 `trainer/trainer_utils.py`（学习率调度、日志、checkpoint 保存/续训）；把按 24GB 卡写的默认配置（batch 32 / 累积 8）改为 batch 16 + 梯度累积 + bf16 + 裁剪 1.0 + max_seq_len 512。
 2. **SFT 数据读取修复**——SFT 数据是带 tools / tool_calls / reasoning_content 的嵌套 JSONL，直接 `datasets.load_dataset` 会报 schema cast 错；改为逐行 `json.loads`，并补齐 chat template 字段（字符串型 tool_calls 反序列化、functions→tools、补默认值）。
 3. **loss mask**——SFT 只对 assistant 回复计算 loss（其余 label 置 -100），避免模型学习复述 user prompt。
-4. **笔记**——`minimind_project_summary.md`：模型逐模块解释、训练流程、踩坑记录。
+4. **笔记**——`minimind_project_summary.md`：模型逐模块解释、训练流程、踩坑记录；`posttraining_notes.md`：后训练 smoke 的命令与问题。
+5. **补 RLAIFDataset**——本地 `dataset/lm_dataset.py` 只有 PretrainDataset / SFTDataset，从上游搬来 `RLAIFDataset` 追加在文件末尾（RL 训练要用）。
+6. **后训练数据与 Reward Model**——HF 上只有 `rlaif.jsonl`（19,502 行）没有 `rlaif-mini`：取前 200 行做 `rlaif-mini.jsonl`，再取 12 条最短 prompt 做 `rlaif-smoke.jsonl`。Reward Model 用 `internlm2-1_8b-reward`（3.4 GB，hf-mirror）。
+7. **后训练实跑**——LoRA / PPO / GRPO 各跑了一个小样本 smoke，记录见 `posttraining_notes.md`。
 
 ## 目录
 
@@ -27,7 +42,10 @@
 | `trainer/train_pretrain.py` | 预训练（改写） |
 | `trainer/trainer_utils.py` | 学习率、日志、checkpoint（改写） |
 | `dataset/lm_dataset.py` | PretrainDataset / SFTDataset（含上面的数据修复） |
-| `trainer/train_full_sft.py` … | 其余训练脚本来自 MiniMind 原仓库 |
+| `trainer/train_full_sft.py` … | 其余训练脚本（含 train_lora.py / train_ppo.py / train_grpo.py）来自 MiniMind 原仓库 |
+| `posttraining_notes.md` | 后训练 smoke 的命令、数字、7 条问题 |
+| `dataset/rlaif-mini.jsonl`、`dataset/rlaif-smoke.jsonl` | 后训练用的小样本（rlaif.jsonl 的前 200 行 / 12 条最短 prompt） |
+| `out/lora/lora_smoke_200_512.pth`、`out/ppo_smoke_512.pth`、`out/grpo_smoke_512.pth` | 三段 smoke 的产物（不入库） |
 | `model/MokioModel.py`、`model/model_lora.py` | 模型结构来自 MokioMind 教程版本，非本人原创 |
 | `eval.py` | 推理入口 |
 | `minimind_project_summary.md` | 学习笔记 |
@@ -36,6 +54,8 @@
 
 ```bash
 # 数据：从 MiniMind 原仓库下载 pretrain_t2t_mini.jsonl、sft_t2t_mini.jsonl 放到 dataset/
+# 后训练 smoke：rlaif.jsonl 前 200 行 → rlaif-mini.jsonl，最短 12 条 → rlaif-smoke.jsonl
+# 详细命令与数字见 posttraining_notes.md
 python trainer/train_pretrain.py --data_path dataset/pretrain_t2t_mini.jsonl \
   --save_dir ../out --batch_size 16 --accumulation_steps 8 --max_seq_len 512 \
   --learning_rate 5e-4 --dtype bfloat16 --hidden_size 512 --num_hidden_layers 8
@@ -47,7 +67,7 @@ python trainer/train_full_sft.py --data_path dataset/sft_t2t_mini.jsonl \
 
 ## 没有做的
 
-- LoRA / PPO / DPO / GRPO 只读了训练代码并写机制笔记，**未实跑 RL**（8GB 显存与时间限制）。
+- 后训练只做了小样本 smoke：LoRA 200 条 / 50 步，PPO、GRPO 12 条 / 12 步。**只证明链路跑通，不说明效果**；没有做 DPO，没有做规模评测。
 - 没有做规模评测与推理速度基准。
 
 ## 许可
