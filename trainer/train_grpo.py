@@ -182,7 +182,6 @@ def grpo_train_epoch(
         mean_r = grouped_rewards.mean(dim=1).repeat_interleave(args.num_generations)
         std_r = grouped_rewards.std(dim=1).repeat_interleave(args.num_generations)
         advantages = torch.clamp((rewards - mean_r) / (std_r + 1e-4), -10, 10)
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
 
         is_eos = completion_ids == tokenizer.eos_token_id
         eos_idx = torch.full(
@@ -194,28 +193,50 @@ def grpo_train_epoch(
             <= eos_idx.unsqueeze(1)
         ).int()
 
-        kl_div = ref_per_token_logps - per_token_logps
-        per_token_kl = torch.exp(kl_div) - kl_div - 1
-        per_token_loss = -(
-            torch.exp(per_token_logps - per_token_logps.detach())
-            * advantages.unsqueeze(1)
-            - args.beta * per_token_kl
-        )
+        # GRPO: 以采样时的策略（旧策略）logp 为参照，同一 batch 内做 num_iterations 次更新。
+        # 原实现 ratio = exp(logp - logp.detach()) 恒为 1，clip 永远不触发（issue #563）。
+        old_per_token_logps = per_token_logps.detach()
+        ratio_mean_val, clip_frac_val = 1.0, 0.0
 
-        loss = (
-            (per_token_loss * completion_mask).sum(dim=1) / completion_mask.sum(dim=1)
-        ).mean() / args.accumulation_steps
-        loss.backward()
+        for inner_iter in range(args.num_iterations):
+            if inner_iter > 0:
+                per_token_logps = get_per_token_logps(
+                    model, outputs, completion_ids.size(1)
+                )
+            ratio = torch.exp(per_token_logps - old_per_token_logps)
+            surr1 = ratio * advantages.unsqueeze(1)
+            surr2 = (
+                torch.clamp(ratio, 1.0 - args.clip_epsilon, 1.0 + args.clip_epsilon)
+                * advantages.unsqueeze(1)
+            )
+            kl_div = ref_per_token_logps - per_token_logps
+            per_token_kl = torch.exp(kl_div) - kl_div - 1
+            per_token_loss = -(torch.min(surr1, surr2) - args.beta * per_token_kl)
 
-        if step % args.accumulation_steps == 0:
-            if args.grad_clip > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad()
+            loss = (
+                (per_token_loss * completion_mask).sum(dim=1)
+                / completion_mask.sum(dim=1)
+            ).mean() / args.accumulation_steps
+            loss.backward()
+
+            if step % args.accumulation_steps == 0:
+                if args.grad_clip > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+
+            with torch.no_grad():
+                ratio_mean_val = ratio.mean().item()
+                clip_frac_val = (
+                    ((ratio < 1.0 - args.clip_epsilon) | (ratio > 1.0 + args.clip_epsilon))
+                    .float()
+                    .mean()
+                    .item()
+                )
 
         if step % args.log_interval == 0 or step == iters:
-            policy_loss_val = loss.item()
+            policy_loss_val = loss.item() * args.accumulation_steps
             avg_reward_val = rewards.mean().item()
             avg_len_val = completion_mask.sum(dim=1).float().mean().item()
             current_lr = optimizer.param_groups[0]["lr"]
@@ -223,7 +244,8 @@ def grpo_train_epoch(
             Logger(
                 f"Epoch: {epoch + 1}, Step: {step}/{iters}, "
                 f"Actor Loss: {policy_loss_val:.6f}, Reward: {avg_reward_val:.6f}, "
-                f"Avg Response Len: {avg_len_val:.2f}, LR: {current_lr:.2e}"
+                f"Avg Response Len: {avg_len_val:.2f}, LR: {current_lr:.2e}, "
+                f"Ratio: {ratio_mean_val:.4f}, ClipFrac: {clip_frac_val:.4f}"
             )
 
             if wandb and is_main_process():
@@ -326,6 +348,8 @@ if __name__ == "__main__":
         "--num_generations", type=int, default=8, help="每个prompt生成的样本数"
     )
     parser.add_argument("--beta", type=float, default=0.02, help="KL惩罚系数")
+    parser.add_argument("--clip_epsilon", type=float, default=0.2, help="GRPO clip 范围")
+    parser.add_argument("--num_iterations", type=int, default=1, help="每个 batch 内的更新次数（GRPO μ）")
     parser.add_argument(
         "--reasoning",
         type=int,
@@ -357,6 +381,9 @@ if __name__ == "__main__":
     if dist.is_initialized():
         args.device = f"cuda:{local_rank}"
     setup_seed(42 + (dist.get_rank() if dist.is_initialized() else 0))
+
+    if args.num_iterations > 1 and args.accumulation_steps > 1:
+        raise ValueError("num_iterations > 1 时请设 --accumulation_steps 1（内层循环自己会 step）")
 
     os.makedirs(args.save_dir, exist_ok=True)
     lm_config = MokioMindConfig(
@@ -409,7 +436,7 @@ if __name__ == "__main__":
         train_ds, batch_size=args.batch_size, sampler=train_sampler
     )
     iters = len(loader_for_count)
-    total_optimizer_steps = max(1, (iters // args.accumulation_steps) * args.epochs)
+    total_optimizer_steps = max(1, (iters // args.accumulation_steps) * args.epochs * args.num_iterations)
     scheduler = CosineAnnealingLR(
         optimizer, T_max=total_optimizer_steps, eta_min=args.learning_rate / 10
     )

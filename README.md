@@ -6,8 +6,8 @@
 
 | 阶段 | 步数 | loss | 耗时 |
 |---|---|---|---|
-| 预训练 | 39,900 / 79,390 | 7.33 → 2.0–2.4 | ~3 h |
-| 全量 SFT | 6,100 | 2.09（最低 1.93） | ~40 min |
+| 预训练 | 40,500 / 79,390 | 7.33 → 2.0–2.4 | ~3 h |
+| 全量 SFT | 7,000 | 2.09（最低 1.93） | ~40 min |
 
 - 模型：约 26M 参数 Decoder-only（hidden 512 / 8 层 / 8 Q 头 / 2 KV 头 / head_dim 64 / vocab 6400 / 上下文 32768），RMSNorm、RoPE+YaRN、GQA、KV Cache、SwiGLU。
 - 硬件：RTX 5060 Laptop 8GB；全程无 OOM。
@@ -19,10 +19,10 @@
 |---|---|---|---|
 | LoRA (r=8) | sft_t2t_mini 前 200 条 | 50 | loss 1.754 → 2.102；LoRA 参数 0.131 M（0.50%） |
 | PPO | rlaif-smoke 12 条 | 12 | Actor Loss 2.099 → 2.515；Reward −2.65 → −3.00 |
-| GRPO (num_gen=4) | rlaif-smoke 12 条 | 12 | Reward −2.68 → −2.41；Actor Loss 每一步打印 0.000000（见下） |
+| GRPO (num_gen=4) | rlaif-smoke 12 条 | 12 | Reward −2.68 → −2.41；修 ratio 后 Actor Loss −0.0023 → −0.000078（不再恒 0） |
 
 - 命令、问题和完整数字见 [`posttraining_notes.md`](posttraining_notes.md)。
-- **GRPO 的 loss 恒为 0 不是收敛**：`train_grpo.py:200` 的 ratio 恒等于 1（issue #563，clip 永不触发），`:185` 又把 advantages 做了全 batch 零均值；KL≈0 时标量 loss 就是 0。
+- **GRPO 的 ratio bug 已修（2026-12-18 晚）**：原 `train_grpo.py:200` 的 ratio 写成 `exp(per_token_logps − per_token_logps.detach())` 恒等于 1（issue #563，clip 永不触发），`:185` 还把 advantages 做了全 batch 再归一化。改法：以采样时 logp 作 old（detach）、同一 batch 内层循环 `--num_iterations 4` 次更新（`--clip_epsilon 0.2`，clip 才可能生效），并去掉全 batch 归一化；复跑 12 步 Actor Loss −0.002285 → −0.000078（不再恒 0），Ratio 0.9999–1.0001（lr 8e-8 太小，ClipFrac 仍 0）。
 - 所有 Avg Response Len 都是 max_gen_len=64 → 输出被截断、没生成 EOS。**smoke 不代表模型效果。**
 
 ### PPO 长跑（2026-12-18）
@@ -45,6 +45,7 @@
 5. **补 RLAIFDataset**——本地 `dataset/lm_dataset.py` 只有 PretrainDataset / SFTDataset，从上游搬来 `RLAIFDataset` 追加在文件末尾（RL 训练要用）。
 6. **后训练数据与 Reward Model**——HF 上只有 `rlaif.jsonl`（19,502 行）没有 `rlaif-mini`：取前 200 行做 `rlaif-mini.jsonl`，再取 12 条最短 prompt 做 `rlaif-smoke.jsonl`。Reward Model 用 `internlm2-1_8b-reward`（3.4 GB，hf-mirror）。
 7. **后训练实跑**——LoRA / PPO / GRPO 各跑了一个小样本 smoke，记录见 `posttraining_notes.md`。
+8. **修 GRPO 的 ratio bug**——改为以采样时 logp 为参照、同一 batch 内层更新 num_iterations 次（clip ε=0.2），去掉 advantages 的全 batch 再归一化；复跑 12 步 Actor Loss 非 0。
 
 ## 目录
 
@@ -54,7 +55,7 @@
 | `trainer/trainer_utils.py` | 学习率、日志、checkpoint（改写） |
 | `dataset/lm_dataset.py` | PretrainDataset / SFTDataset（含上面的数据修复） |
 | `trainer/train_full_sft.py` … | 其余训练脚本（含 train_lora.py / train_ppo.py / train_grpo.py）来自 MiniMind 原仓库 |
-| `posttraining_notes.md` | 后训练 smoke 的命令、数字、2 条问题 |
+| `posttraining_notes.md` | 后训练 smoke 的命令、数字、问题（含已修的 GRPO ratio） |
 | `dataset/rlaif-mini.jsonl`、`dataset/rlaif-smoke.jsonl` | 后训练用的小样本（rlaif.jsonl 的前 200 行 / 12 条最短 prompt） |
 | `out/lora/lora_smoke_200_512.pth`、`out/ppo_smoke_512.pth`、`out/grpo_smoke_512.pth` | 三段 smoke 的产物（不入库） |
 | `model/MokioModel.py`、`model/model_lora.py` | 模型结构来自 MokioMind 教程版本，非本人原创 |
@@ -78,7 +79,7 @@ python trainer/train_full_sft.py --data_path dataset/sft_t2t_mini.jsonl \
 
 ## 没有做的
 
-- 后训练：LoRA 200 条 / 50 步 smoke；PPO 跑了 2700 步 + 修 KL 后 2500 步（留出 50 题 reward 无显著提升）；GRPO 12 步。**只证明链路跑通，不说明效果**；没有做 DPO，没有做规模评测。
+- 后训练：LoRA 200 条 / 50 步 smoke；PPO 跑了 2700 步 + 修 KL 后 2500 步（留出 50 题 reward 无显著提升）；GRPO 12 步（修 ratio 后复跑 12 步）。**只证明链路跑通，不说明效果**；没有做 DPO，没有做规模评测。
 - 没有做规模评测与推理速度基准。
 
 ## 许可

@@ -52,12 +52,29 @@ python train_grpo.py --reasoning 0 --data_path ../dataset/rlaif-smoke.jsonl \
 - 产物：`out/grpo_smoke_512.pth`（58.2 MB）、`checkpoints/grpo_smoke_512_resume.pth`
 - 为什么 loss 是 0：`train_grpo.py:200` 的 ratio 写成 `torch.exp(per_token_logps - per_token_logps.detach())`，恒等于 1（clip 永远不会触发，即 issue #563）；同时 `:185` 把 advantages 做了全 batch 零均值归一化，KL≈0 时 loss 的标量就约等于 0。**不要把 0.000000 当成“训练成功”**。
 
+### 修复后复跑（2026-12-18 晚，num_iterations=4，12 步）
+
+```bash
+cd trainer
+python train_grpo.py --reasoning 0 --data_path ../dataset/rlaif-smoke.jsonl \
+  --reward_model_path "D:/daima/python project/internlm2-1_8b-reward" \
+  --epochs 1 --batch_size 1 --num_generations 4 --max_seq_len 128 --max_gen_len 64 \
+  --save_dir ../out --save_weight grpo_ratiofix --save_interval 6 --log_interval 1 --num_workers 0 \
+  --num_iterations 4 --clip_epsilon 0.2
+```
+
+- 改法：old_per_token_logps = 采样时 `per_token_logps.detach()`；同一个 batch 内层循环 `num_iterations` 次（每次重算 `per_token_logps`），`ratio = exp(new − old)`，`loss = −min(ratio·A, clip(ratio, 1±ε)·A) + β·k3`；删掉 advantages 的全 batch 再归一化（只保留组内标准化）。scheduler 的 T_max 也乘以 num_iterations。
+- 12/12 步：Actor Loss −0.002285 → 0.000000 → −0.001104 → −0.000743 → −0.000648 → 0.000000 → −0.000416 → −0.000311 → −0.000235 → −0.000154 → −0.000111 → −0.000078（不再恒 0）；Reward −2.676 → −2.411（同数据同 seed，与修复前一致）
+- Ratio 0.9999–1.0001；ClipFrac 0.0000（lr 8e-8、ε=0.2 → 4 次内层更新后 ratio 只动了 1e-4，clip 分支还在但没被触发；要触发需更大 lr）
+- 第 2、6 步 Reward=−3.0（4 条生成全是同一分）→ advantage 全 0 → loss 0：这是组内无差异的正常结果，不是 bug
+- 产物：`out/grpo_ratiofix_512.pth`、`checkpoints/grpo_ratiofix_512_resume.pth`；日志 `_grpo_ratiofix.log`
+
 ## 问题记录（只留与训练本身有关的 2 条）
 
 | # | 现象 | 原因 | 处理 |
 |---|---|---|---|
 | 1 | 默认 `max_gen_len=1536`、`max_seq_len=66` 对 8GB 太大 | 是给大显存/长文本的默认值 | smoke 用 `--max_seq_len 128 --max_gen_len 64`；**Avg Response Len 恒 64 → 被 max_gen_len 截断，没生成 EOS** |
-| 2 | GRPO 每步 Actor Loss 0.000000 | `train_grpo.py:200` 的 ratio 写成 `exp(per_token_logps - per_token_logps.detach())` 恒等于 1（clip 永不触发，issue #563）；`:185` 又把 advantages 做了全 batch 零均值归一化，KL≈0 时标量 loss 就是 0 | 记录，不改；补跑时要修 |
+| 2 | GRPO 每步 Actor Loss 0.000000 | `train_grpo.py:200` 的 ratio 写成 `exp(per_token_logps - per_token_logps.detach())` 恒等于 1（clip 永不触发，issue #563）；`:185` 又把 advantages 做了全 batch 零均值归一化，KL≈0 时标量 loss 就是 0 | **已修（2026-12-18 晚）**：old=采样时 logp、同 batch 内层更新 num_iterations=4 次（clip ε=0.2）、删全 batch 归一化；复跑 12 步 Actor Loss 非 0，见上 |
 
 ## 复现（smoke）
 

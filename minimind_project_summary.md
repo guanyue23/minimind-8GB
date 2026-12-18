@@ -470,7 +470,7 @@ self.model.embed_tokens.weight = self.lm_head.weight
 
 ```text
 100 步: 7.33
-39900 步: 2.0~2.4
+40500 步: 2.0~2.4
 ```
 
 ---
@@ -512,7 +512,7 @@ self.model.embed_tokens.weight = self.lm_head.weight
 
 ```text
 100 步: 2.57
-6100 步: 2.09
+7000 步: 2.09
 ```
 
 ---
